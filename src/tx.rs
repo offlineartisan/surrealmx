@@ -929,7 +929,7 @@ impl TransactionInner {
 
 			// Retrieve all transactions committed since we began, under one
 			// pin for every slot and chain read
-			let _pin = crate::sync::pin();
+			let guard = crate::sync::pin();
 			// A commit at or below the snapshot's version is visible to this
 			// transaction, or aborted: its slot is its version, and the clock
 			// passed it in order. It is not concurrent with this transaction.
@@ -970,10 +970,9 @@ impl TransactionInner {
 			for s in (applied + 1)..version {
 				let mut spins = 0;
 				let outcome = loop {
-					let read = self
-						.database
-						.commit_ring
-						.read(s, |tx| self.check_concurrent_commit(tx, &commit_entry, has_writes));
+					let read = self.database.commit_ring.read_pinned(&guard, s, |tx| {
+						self.check_concurrent_commit(tx, &commit_entry, has_writes)
+					});
 					match read {
 						SlotRead::Ready(outcome) => break outcome,
 						// Claimed before us but not yet published: wait

@@ -384,8 +384,15 @@ impl Inner {
 	pub(crate) fn try_advance_merge_clock(&self) {
 		let max_claimed = self.commit_ring.claimed();
 		let cur = self.oracle.timestamp.load(Ordering::SeqCst);
+		if cur >= max_claimed {
+			return;
+		}
+		// One pin covers every merge-ring lookup in the walk below
+		let guard = crate::sync::pin();
 		let mut target = cur;
-		while target < max_claimed && self.transaction_merge_queue.contains(target + 1) {
+		while target < max_claimed
+			&& self.transaction_merge_queue.contains_pinned(&guard, target + 1)
+		{
 			target += 1;
 		}
 		if target > cur {
@@ -450,14 +457,21 @@ impl Inner {
 			}
 			let max_published = self.oracle.timestamp.load(Ordering::SeqCst);
 			let mut target = self.merge_retire_id.load(Ordering::SeqCst);
-			while target < max_published {
-				let next = target + 1;
-				match self.transaction_merge_queue.get(next, |m| m.applied.load(Ordering::SeqCst)) {
-					Some(false) => break,
-					Some(true) => self.transaction_merge_queue.remove(next),
-					None => {}
+			if target < max_published {
+				// One pin covers every merge-ring read and removal below
+				let guard = crate::sync::pin();
+				while target < max_published {
+					let next = target + 1;
+					match self
+						.transaction_merge_queue
+						.get_pinned(&guard, next, |m| m.applied.load(Ordering::SeqCst))
+					{
+						Some(false) => break,
+						Some(true) => self.transaction_merge_queue.remove_pinned(&guard, next),
+						None => {}
+					}
+					target = next;
 				}
-				target = next;
 			}
 			self.merge_retire_id.fetch_max(target, Ordering::SeqCst);
 			self.merge_retiring.store(false, Ordering::SeqCst);
@@ -466,9 +480,10 @@ impl Inner {
 			if next > self.oracle.timestamp.load(Ordering::SeqCst) {
 				return;
 			}
+			let guard = crate::sync::pin();
 			let applied = self
 				.transaction_merge_queue
-				.get(next, |m| m.applied.load(Ordering::SeqCst))
+				.get_pinned(&guard, next, |m| m.applied.load(Ordering::SeqCst))
 				.unwrap_or(true);
 			if !applied {
 				return;

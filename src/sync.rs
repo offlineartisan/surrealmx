@@ -49,18 +49,26 @@ pub(crate) use epoch_cell::ArcCell;
 #[cfg(loom)]
 pub(crate) use substitute::ArcCell;
 
+/// Epoch guard type returned by [`pin`].
+#[cfg(not(loom))]
+pub(crate) type Guard = crossbeam_epoch::Guard;
+
+/// Epoch guard type returned by [`pin`] under loom.
+#[cfg(loom)]
+pub(crate) type Guard = ();
+
 /// Pins the current thread for a run of [`ArcCell`] reads. Each read pins
 /// on its own, but a pin taken while one is held costs no fence.
 #[cfg(not(loom))]
 #[inline]
-pub(crate) fn pin() -> crossbeam_epoch::Guard {
+pub(crate) fn pin() -> Guard {
 	crossbeam_epoch::pin()
 }
 
 /// Pins the current thread for a run of [`ArcCell`] reads.
 #[cfg(loom)]
 #[inline]
-pub(crate) const fn pin() {}
+pub(crate) const fn pin() -> Guard {}
 
 #[cfg(any(loom, miri))]
 mod substitute {
@@ -105,9 +113,21 @@ mod substitute {
 			f(self.0.read().as_ref())
 		}
 
+		pub(crate) fn read_pinned<R>(
+			&self,
+			_guard: &super::Guard,
+			f: impl FnOnce(Option<&Arc<T>>) -> R,
+		) -> R {
+			self.read(f)
+		}
+
 		pub(crate) fn swap(&self, value: Option<Arc<T>>) {
 			let old = std::mem::replace(&mut *self.0.write(), value);
 			drop(old);
+		}
+
+		pub(crate) fn swap_pinned(&self, _guard: &super::Guard, value: Option<Arc<T>>) {
+			self.swap(value);
 		}
 	}
 }
@@ -158,14 +178,26 @@ mod epoch_cell {
 
 	impl<T: Send + Sync + 'static> ArcCell<T> {
 		/// Runs `f` on the current value.
+		#[inline]
 		pub(crate) fn read<R>(&self, f: impl FnOnce(Option<&Arc<T>>) -> R) -> R {
-			let _guard = epoch::pin();
+			let guard = epoch::pin();
+			self.read_pinned(&guard, f)
+		}
+
+		/// Runs `f` on the current value under an already-held epoch guard,
+		/// avoiding per-read TLS pin/unpin overhead in tight loops.
+		#[inline]
+		pub(crate) fn read_pinned<R>(
+			&self,
+			_guard: &epoch::Guard,
+			f: impl FnOnce(Option<&Arc<T>>) -> R,
+		) -> R {
 			let raw = self.ptr.load(Ordering::Acquire);
 			if raw.is_null() {
 				return f(None);
 			}
-			// SAFETY: `raw` came from `Arc::into_raw` in `swap`, and the count
-			// it carries is released only by the deferred function in `swap`
+			// SAFETY: `raw` came from `Arc::into_raw` in `swap` / `swap_pinned`,
+			// and the count it carries is released only by the deferred function
 			// or by `drop`. The deferred function runs after every guard that
 			// was active when it was deferred has been dropped, and `_guard`
 			// was pinned before the load that found `raw` in the cell, so it
@@ -177,6 +209,7 @@ mod epoch_cell {
 
 		/// Replaces the value. The previous value is released once no read
 		/// can still observe it.
+		#[inline]
 		pub(crate) fn swap(&self, value: Option<Arc<T>>) {
 			let new = value.map_or(ptr::null_mut(), |v| Arc::into_raw(v).cast_mut());
 			let old = self.ptr.swap(new, Ordering::AcqRel);
@@ -188,6 +221,24 @@ mod epoch_cell {
 			// point can hold it, and the collector runs the function only
 			// after they have all unpinned
 			epoch::pin().defer(move || {
+				let retired = retired;
+				// SAFETY: the function owns the count `old` carries, and runs
+				// exactly once, after the last read that could lend it.
+				drop(unsafe { Arc::from_raw(retired.0) });
+			});
+		}
+
+		/// Replaces the value under an already-held epoch guard, deferring
+		/// reclamation of the replaced `Arc` on `guard` without re-pinning.
+		#[inline]
+		pub(crate) fn swap_pinned(&self, guard: &epoch::Guard, value: Option<Arc<T>>) {
+			let new = value.map_or(ptr::null_mut(), |v| Arc::into_raw(v).cast_mut());
+			let old = self.ptr.swap(new, Ordering::AcqRel);
+			if old.is_null() {
+				return;
+			}
+			let retired = Retired(old.cast_const());
+			guard.defer(move || {
 				let retired = retired;
 				// SAFETY: the function owns the count `old` carries, and runs
 				// exactly once, after the last read that could lend it.

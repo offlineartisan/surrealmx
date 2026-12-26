@@ -124,6 +124,56 @@ impl Readers {
 			.count()
 	}
 
+	/// Scan a contiguous slice of slots for the minimum value, returning
+	/// `None` if any slot holds [`SLOT_PINNING`].
+	///
+	/// Caller guarantees `min < SLOT_UNPINNED`, so any [`SLOT_UNPINNED`]
+	/// slot (`u64::MAX - 1`) leaves `min` unchanged without branching, and
+	/// the maximum observed value equals [`SLOT_PINNING`] (`u64::MAX`) if
+	/// and only if at least one slot is currently pinning.
+	#[inline]
+	fn scan_slice_fast(
+		slots: &[CachePadded<Slot>],
+		dim: &impl Fn(&Slot) -> &AtomicU64,
+		mut min: u64,
+	) -> Option<u64> {
+		let mut m0 = min;
+		let mut m1 = min;
+		let mut m2 = min;
+		let mut m3 = min;
+		let mut hi0 = 0u64;
+		let mut hi1 = 0u64;
+		let mut hi2 = 0u64;
+		let mut hi3 = 0u64;
+		let (chunks, remainder) = slots.as_chunks::<4>();
+		for c in chunks {
+			let v0 = dim(&c[0]).load(Ordering::SeqCst);
+			let v1 = dim(&c[1]).load(Ordering::SeqCst);
+			let v2 = dim(&c[2]).load(Ordering::SeqCst);
+			let v3 = dim(&c[3]).load(Ordering::SeqCst);
+			m0 = m0.min(v0);
+			m1 = m1.min(v1);
+			m2 = m2.min(v2);
+			m3 = m3.min(v3);
+			hi0 = hi0.max(v0);
+			hi1 = hi1.max(v1);
+			hi2 = hi2.max(v2);
+			hi3 = hi3.max(v3);
+		}
+		let mut hi = hi0.max(hi1).max(hi2).max(hi3);
+		min = m0.min(m1).min(m2).min(m3);
+		for slot in remainder {
+			let v = dim(slot).load(Ordering::SeqCst);
+			min = min.min(v);
+			hi = hi.max(v);
+		}
+		if hi == SLOT_PINNING {
+			None
+		} else {
+			Some(min)
+		}
+	}
+
 	/// Compute the earliest pinned watermark value across all slots.
 	///
 	/// Returns `None` if any slot is in [`SLOT_PINNING`] state.
@@ -137,7 +187,29 @@ impl Readers {
 		fence(Ordering::SeqCst);
 		let len = self.len.load(Ordering::SeqCst);
 		let mut min = fallback;
-		for (c, chunk) in self.chunks.iter().enumerate().take(len.div_ceil(CHUNK_SIZE)) {
+		let num_chunks = len.div_ceil(CHUNK_SIZE);
+		if fallback < SLOT_UNPINNED {
+			for (c, chunk) in self.chunks.iter().enumerate().take(num_chunks) {
+				// A chunk is allocated before any of its slots is pinned
+				let Some(chunk) = chunk.get() else {
+					continue;
+				};
+				let base = c << CHUNK_BITS;
+				let active = &chunk[..(len - base).min(CHUNK_SIZE)];
+				match exclude {
+					Some(excl) if excl >= base && excl - base < active.len() => {
+						let idx = excl - base;
+						min = Self::scan_slice_fast(&active[..idx], &dim, min)?;
+						min = Self::scan_slice_fast(&active[idx + 1..], &dim, min)?;
+					}
+					_ => {
+						min = Self::scan_slice_fast(active, &dim, min)?;
+					}
+				}
+			}
+			return Some(min);
+		}
+		for (c, chunk) in self.chunks.iter().enumerate().take(num_chunks) {
 			// A chunk is allocated before any of its slots is pinned
 			let Some(chunk) = chunk.get() else {
 				continue;

@@ -46,7 +46,7 @@
 //! completed prefix, so a released entry was complete, and a slot that
 //! holds its own sequence number without an entry reads as gone.
 
-use crate::sync::{ArcCell, AtomicU64, RwLock};
+use crate::sync::{ArcCell, AtomicU64, Guard, RwLock};
 use crossbeam_utils::CachePadded;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -190,26 +190,29 @@ impl<T: RingEntry + Send + Sync + 'static> CommitRing<T> {
 		let slot = self.slot(seq);
 		// The sequence number this slot held one lap earlier, if any
 		let start = self.start.load(Ordering::Relaxed);
-		let previous = seq.checked_sub(self.capacity).filter(|p| *p >= start);
+		let Some(previous) = seq.checked_sub(self.capacity).filter(|p| *p >= start) else {
+			// First lap: nothing has ever been stored in this slot, so
+			// `swap` replaces null and needs no epoch pin.
+			let writer = slot.writer.write();
+			slot.entry.swap(Some(entry));
+			slot.seq.store(seq, Ordering::Release);
+			drop(writer);
+			return;
+		};
+		let guard = crate::sync::pin();
 		let mut spins = 0;
 		loop {
-			let guard = slot.writer.write();
-			let free = match previous {
-				// First lap: nothing has ever been stored in this slot
-				None => true,
-				Some(p) => {
-					slot.seq.load(Ordering::Relaxed) == p
-						&& slot.entry.read(|e| e.is_none_or(|e| e.is_complete()))
-				}
-			};
+			let writer = slot.writer.write();
+			let free = slot.seq.load(Ordering::Relaxed) == previous
+				&& slot.entry.read_pinned(&guard, |e| e.is_none_or(|e| e.is_complete()));
 			if free {
 				// The previous occupant is released once no reader can see it
-				slot.entry.swap(Some(entry));
+				slot.entry.swap_pinned(&guard, Some(entry));
 				slot.seq.store(seq, Ordering::Release);
-				drop(guard);
+				drop(writer);
 				return;
 			}
-			drop(guard);
+			drop(writer);
 			crate::sync::backoff(spins);
 			spins += 1;
 		}
@@ -222,14 +225,28 @@ impl<T: RingEntry + Send + Sync + 'static> CommitRing<T> {
 	}
 
 	/// Inspects the entry published at `seq`, without locking.
+	#[cfg(test)]
 	pub(crate) fn read<R>(&self, seq: u64, f: impl FnOnce(&Arc<T>) -> R) -> SlotRead<R> {
+		let guard = crate::sync::pin();
+		self.read_pinned(&guard, seq, f)
+	}
+
+	/// Inspects the entry published at `seq` under an already-held epoch guard,
+	/// without locking.
+	#[inline]
+	pub(crate) fn read_pinned<R>(
+		&self,
+		guard: &Guard,
+		seq: u64,
+		f: impl FnOnce(&Arc<T>) -> R,
+	) -> SlotRead<R> {
 		let slot = self.slot(seq);
 		// The sequence number is written after the entry, so an entry for
 		// `seq` or a later lap is visible once it covers `seq`
 		if slot.seq.load(Ordering::Acquire) < seq {
 			return SlotRead::Pending;
 		}
-		slot.entry.read(|entry| match entry {
+		slot.entry.read_pinned(guard, |entry| match entry {
 			Some(e) => match e.seq().cmp(&seq) {
 				std::cmp::Ordering::Equal => SlotRead::Ready(f(e)),
 				// Overwritten by a later lap
@@ -276,14 +293,17 @@ impl<T: RingEntry + Send + Sync + 'static> CommitRing<T> {
 	/// Advances the contiguous completed prefix as far as currently
 	/// possible. Never passes the published prefix.
 	pub(crate) fn advance_completed(&self) {
-		// One pin covers every slot read below
-		let _pin = crate::sync::pin();
 		let published = self.published.load(Ordering::Acquire);
 		let mut cur = self.completed.load(Ordering::Acquire);
+		if cur >= published {
+			return;
+		}
+		// One pin covers every slot read below
+		let guard = crate::sync::pin();
 		loop {
 			let mut target = cur;
 			while target < published {
-				let complete = match self.read(target + 1, |e| e.is_complete()) {
+				let complete = match self.read_pinned(&guard, target + 1, |e| e.is_complete()) {
 					SlotRead::Ready(complete) => complete,
 					// Only a complete occupant is ever overwritten or
 					// released. A released slot is only reached from a
@@ -322,24 +342,34 @@ impl<T: RingEntry + Send + Sync + 'static> CommitRing<T> {
 	pub(crate) fn advance_taken(&self, new_taken: u64) {
 		let new_taken = new_taken.min(self.completed());
 		let prev = self.taken.fetch_max(new_taken, Ordering::SeqCst);
+		if prev >= new_taken {
+			return;
+		}
+		// One pin covers every deferred release below
+		let guard = crate::sync::pin();
 		// Concurrent advances release disjoint ranges, and only the most
 		// recent lap of sequences can still hold an entry
 		let from = prev.max(new_taken.saturating_sub(self.capacity));
 		for seq in (from + 1)..=new_taken {
-			self.release(seq);
+			self.release_pinned(&guard, seq);
 		}
 	}
 
 	/// Drops the entry of a retired sequence, keeping its sequence number.
-	fn release(&self, seq: u64) {
+	fn release_pinned(&self, guard: &Guard, seq: u64) {
 		let slot = self.slot(seq);
-		let guard = slot.writer.write();
-		// A later lap may already own the slot
+		// Fast check before acquiring the writer lock: a later lap may
+		// already own this slot (sequences in a slot are strictly monotonic).
+		if slot.seq.load(Ordering::Acquire) != seq {
+			return;
+		}
+		let writer = slot.writer.write();
+		// Re-check under the writer lock in case a later lap raced in
 		if slot.seq.load(Ordering::Relaxed) == seq {
 			// Released once no reader can see it
-			slot.entry.swap(None);
+			slot.entry.swap_pinned(guard, None);
 		}
-		drop(guard);
+		drop(writer);
 	}
 
 	/// The contiguous published prefix bound.

@@ -32,7 +32,7 @@
 //! slot's writer lock.
 
 use crate::queue::Merge;
-use crate::sync::{backoff, ArcCell, RwLock};
+use crate::sync::{backoff, ArcCell, Guard, RwLock};
 use byteslice::ByteSlice;
 use std::sync::Arc;
 
@@ -105,26 +105,57 @@ impl MergeRing {
 	}
 
 	/// Runs `f` on the merge for `version`, if it is in the ring.
+	#[cfg(test)]
 	#[inline]
 	pub(crate) fn get<R>(&self, version: u64, f: impl FnOnce(&Arc<Merge>) -> R) -> Option<R> {
-		self.slot(version).entry.read(|e| e.filter(|m| m.version == version).map(f))
+		let guard = crate::sync::pin();
+		self.get_pinned(&guard, version, f)
+	}
+
+	/// Runs `f` on the merge for `version` under an already-held epoch guard,
+	/// if it is in the ring.
+	#[inline]
+	pub(crate) fn get_pinned<R>(
+		&self,
+		guard: &Guard,
+		version: u64,
+		f: impl FnOnce(&Arc<Merge>) -> R,
+	) -> Option<R> {
+		self.slot(version).entry.read_pinned(guard, |e| e.filter(|m| m.version == version).map(f))
 	}
 
 	/// Whether the merge for `version` is in the ring.
+	#[cfg(test)]
 	#[inline]
 	pub(crate) fn contains(&self, version: u64) -> bool {
-		self.get(version, |_| ()).is_some()
+		let guard = crate::sync::pin();
+		self.contains_pinned(&guard, version)
+	}
+
+	/// Whether the merge for `version` is in the ring, under an already-held
+	/// epoch guard.
+	#[inline]
+	pub(crate) fn contains_pinned(&self, guard: &Guard, version: u64) -> bool {
+		self.get_pinned(guard, version, |_| ()).is_some()
 	}
 
 	/// Removes the merge for `version`, if it is in the ring.
+	#[cfg(test)]
 	pub(crate) fn remove(&self, version: u64) {
+		let guard = crate::sync::pin();
+		self.remove_pinned(&guard, version);
+	}
+
+	/// Removes the merge for `version` under an already-held epoch guard, if
+	/// it is in the ring.
+	pub(crate) fn remove_pinned(&self, guard: &Guard, version: u64) {
 		let slot = self.slot(version);
-		let guard = slot.writer.write();
-		if slot.entry.read(|e| e.is_some_and(|m| m.version == version)) {
+		let writer = slot.writer.write();
+		if slot.entry.read_pinned(guard, |e| e.is_some_and(|m| m.version == version)) {
 			// Released once no reader can see it
-			slot.entry.swap(None);
+			slot.entry.swap_pinned(guard, None);
 		}
-		drop(guard);
+		drop(writer);
 	}
 
 	/// Looks for the newest merge with a version in `(after, upto]` that
@@ -137,10 +168,10 @@ impl MergeRing {
 		f: impl FnOnce(&Option<ByteSlice>) -> R,
 	) -> Option<R> {
 		// One pin covers every slot read below
-		let _pin = crate::sync::pin();
+		let guard = crate::sync::pin();
 		let mut f = Some(f);
 		(after.saturating_add(1)..=upto).rev().find_map(|version| {
-			self.get(version, |m| {
+			self.get_pinned(&guard, version, |m| {
 				if !m.may_contain_key(key) {
 					return None;
 				}
@@ -161,11 +192,11 @@ impl MergeRing {
 		end: &ByteSlice,
 	) -> Vec<Arc<Merge>> {
 		// One pin covers every slot read below
-		let _pin = crate::sync::pin();
+		let guard = crate::sync::pin();
 		(after.saturating_add(1)..=upto)
 			.rev()
 			.filter_map(|version| {
-				self.get(version, |m| match (&m.min_key, &m.max_key) {
+				self.get_pinned(&guard, version, |m| match (&m.min_key, &m.max_key) {
 					(Some(min), Some(max))
 						if max.as_slice() >= beg.as_slice() && min.as_slice() < end.as_slice() =>
 					{
